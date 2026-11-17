@@ -1,0 +1,24 @@
+# --- API ---
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+pydantic>=2.7,<3
+pydantic-settings>=2.3
+
+# --- RAG core ---
+pymupdf>=1.24
+sentence-transformers>=3.0
+chromadb>=0.5.5
+rank-bm25>=0.2.2
+numpy
+
+# --- LLM ---
+openai>=1.40
+
+# --- Conversation storage (PostgreSQL) ---
+sqlalchemy>=2.0
+psycopg[binary]>=3.1
+
+# --- Tests ---
+pytest>=8.0
+httpx>=0.27

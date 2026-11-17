@@ -1,0 +1,22 @@
+# Local PostgreSQL for conversation storage.
+#   docker compose up -d      (start)
+#   docker compose down       (stop; data is kept in the named volume)
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: rag_chatbot_postgres
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: rag
+      POSTGRES_DB: rag_chatbot
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag -d rag_chatbot"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  pgdata:
