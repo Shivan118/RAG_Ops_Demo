@@ -37,4 +37,18 @@ Follow-up question: {question}
 
 Standalone question:"""
 
-NOT_FOUND_ANSWER = "I couldn't find that in the uploaded documents."
+RERANK_SYSTEM_PROMPT = """You are a search relevance judge. For each numbered passage, rate how useful
+it is for answering the user's question, from 0 to 10:
+10 = directly answers it, 6-8 = contains important supporting facts,
+3-5 = partially related, 0-2 = unrelated.
+Use the file name too: it often says whose document a passage comes from.
+Respond with JSON only: {"scores": [{"id": 1, "score": 7}, ...]} with one entry per passage."""
+
+RERANK_USER_TEMPLATE = """Question: {question}
+
+Passages ({n}):
+{passages}
+
+Return the JSON scores for all {n} passages."""
+
+NOT_FOUND_ANSWER ="I couldn't find that in the uploaded documents."

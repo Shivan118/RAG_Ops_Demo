@@ -10,7 +10,7 @@ export const STEPS = [
   },
   {
     id: "embed", icon: "🧬", stage: "Prepare", title: "Embed the question",
-    explain: "all-MiniLM-L6-v2 turns the question into 384 numbers. Texts with similar meaning get similar numbers.",
+    explain: "OpenAI text-embedding-3-small turns the question into 1,536 numbers. Texts with similar meaning get similar numbers.",
   },
   {
     id: "cache", icon: "⚡", stage: "Cache", title: "Check the answer cache",
@@ -29,8 +29,8 @@ export const STEPS = [
     explain: "Combines both ranked lists. score = Σ 1/(60 + rank), so chunks ranked high by both searches rise to the top.",
   },
   {
-    id: "rerank", icon: "🏆", stage: "Rank", title: "Rerank with a cross-encoder",
-    explain: "A cross-encoder reads question + chunk together and scores true relevance. We keep the best few.",
+    id: "rerank", icon: "🏆", stage: "Rank", title: "Rerank with an LLM judge",
+    explain: "An OpenAI model reads the question with each candidate chunk and scores relevance 0-10 in one call. We keep the best few.",
   },
   {
     id: "guardrail", icon: "🛡️", stage: "Rank", title: "Relevance guardrail",

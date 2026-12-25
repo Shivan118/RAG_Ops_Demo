@@ -5,7 +5,7 @@ ASK     question
           -> (1) query rewriting using chat history     [advanced: conversational RAG]
           -> (2) cache lookup (exact, then semantic)     [skip the LLM on repeats]
           -> (3) hybrid retrieval: vector + BM25 + RRF   [advanced: hybrid search]
-          -> (4) cross-encoder reranking                 [advanced: reranking]
+          -> (4) LLM reranking (OpenAI scores chunks)    [advanced: reranking]
           -> (5) relevance guardrail                     [advanced: refuse when unsure]
           -> (6) LLM answer with [S#] citations          [grounded generation]
           -> (7) save to cache + PostgreSQL
@@ -233,7 +233,7 @@ class RAGPipeline:
             info.update(model=type(self.reranker).__name__, kept=len(top_chunks),
                         of=len(candidates), hits=_snapshot(top_chunks, "rerank", extra=("rrf",)))
 
-        # (5) optional guardrail: drop chunks the cross-encoder considers irrelevant
+        # (5) optional guardrail: drop chunks the reranker scored as irrelevant
         with trace.step("guardrail") as info:
             threshold = self.settings.min_relevance_score
             before = len(top_chunks)

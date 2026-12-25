@@ -1,5 +1,7 @@
 // All calls to the FastAPI backend live here, so components stay simple.
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000";
+// Unset (local dev) -> talk to uvicorn on :8000.
+// Empty string (Docker/Kubernetes build) -> same origin; nginx proxies /api to the backend.
+const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 
 async function request(path, options = {}) {
   let res;

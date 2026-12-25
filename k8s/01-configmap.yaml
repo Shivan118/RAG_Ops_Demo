@@ -1,0 +1,50 @@
+# Non-secret settings. The backend reads these as environment variables
+# (the same names as in backend/.env.example). Change a value, re-apply, then
+# `kubectl rollout restart deployment/rag-backend -n rag-chatbot` to pick it up.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rag-config
+  namespace: rag-chatbot
+  labels:
+    app.kubernetes.io/part-of: rag-chatbot
+data:
+  # --- LLM ---
+  LLM_PROVIDER: "openai"          # "mock" = offline answers, no API key needed
+  OPENAI_MODEL: "gpt-4o-mini"
+  LLM_TEMPERATURE: "0.1"
+  LLM_MAX_TOKENS: "700"
+
+  # --- Embeddings & reranking (OpenAI API calls; no local models) ---
+  EMBEDDING_MODEL: "text-embedding-3-small"
+  EMBEDDING_BATCH_SIZE: "96"
+  RERANKER_ENABLED: "true"
+  RERANKER_MODEL: "gpt-4o-mini"
+  RERANK_CANDIDATES: "15"
+
+  # --- Retrieval ---
+  CHUNK_SIZE: "800"
+  CHUNK_OVERLAP: "150"
+  RETRIEVAL_TOP_K: "12"
+  RERANK_TOP_N: "5"
+  HISTORY_TURNS: "4"
+
+  # --- Cache ---
+  CACHE_ENABLED: "true"
+  CACHE_TTL_SECONDS: "3600"
+  CACHE_MAX_ENTRIES: "300"
+  SEMANTIC_CACHE_THRESHOLD: "0.95"
+
+  # --- Storage paths inside the container (on the persistent volume) ---
+  CHROMA_DIR: "/app/data/chroma"
+  UPLOAD_DIR: "/app/data/uploads"
+  MAX_UPLOAD_MB: "25"
+
+  # --- PostgreSQL (non-secret parts; the password lives in the Secret) ---
+  POSTGRES_USER: "rag"
+  POSTGRES_DB: "rag_chatbot"
+  POSTGRES_HOST: "rag-postgres"
+  POSTGRES_PORT: "5432"
+
+  # Same-origin via nginx, so CORS is not really used; kept for direct API access.
+  CORS_ORIGINS: "http://localhost:30080,http://localhost:8080"

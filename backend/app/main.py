@@ -20,11 +20,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from app.cache import SemanticCache
 from app.config import Settings, get_settings
 from app.database import ConversationStore
-from app.embeddings import get_embedder
+from app.embeddings import build_embedder
 from app.exceptions import NotFoundError, RAGError
 from app.llm import build_llm
 from app.rag_pipeline import RAGPipeline
-from app.reranker import get_reranker
+from app.reranker import build_reranker
 from app.schemas import AskRequest, AskResponse, ConversationOut, DocumentInfo, MessageOut
 from app.vector_store import VectorStore
 
@@ -38,9 +38,9 @@ def build_pipeline(settings: Settings) -> RAGPipeline:
     conversations.init_schema()
     return RAGPipeline(
         settings=settings,
-        store=VectorStore(settings.chroma_dir, settings.chroma_collection),
-        embedder=get_embedder(settings.embedding_model),
-        reranker=get_reranker(settings.reranker_enabled, settings.reranker_model),
+        store=VectorStore(settings.chroma_dir, settings.collection_name),
+        embedder=build_embedder(settings),
+        reranker=build_reranker(settings),
         llm=build_llm(settings),
         conversations=conversations,
         cache=SemanticCache(
@@ -82,6 +82,23 @@ def create_app(pipeline: RAGPipeline | None = None, settings: Settings | None = 
     def health(request: Request):
         p = rag(request)
         return {"status": "ok", "llm": p.llm.name, "chunks_indexed": p.store.count()}
+
+    # Kubernetes probes. "live" = the process is responsive (restart it if not);
+    # "ready" = it can serve traffic right now (dependencies reachable).
+    @app.get("/api/health/live")
+    def live():
+        return {"status": "alive"}
+
+    @app.get("/api/health/ready")
+    def ready(request: Request):
+        p = rag(request)
+        try:
+            p.conversations.ping()
+            chunks = p.store.count()
+        except Exception as exc:
+            log.warning("Readiness check failed: %s", exc)
+            return JSONResponse(status_code=503, content={"status": "not ready", "detail": str(exc)[:200]})
+        return {"status": "ready", "chunks_indexed": chunks}
 
     # ------------------------------------------------------------- documents
     @app.post("/api/documents", response_model=DocumentInfo)

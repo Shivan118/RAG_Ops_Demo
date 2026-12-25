@@ -1,0 +1,50 @@
+# Rendered at container start: ${BACKEND_URL} comes from the environment.
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+
+    # Must be >= MAX_UPLOAD_MB on the backend.
+    client_max_body_size 30m;
+
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1024;
+
+    # Probe endpoint for Kubernetes (does not touch the backend).
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # API -> FastAPI backend (same origin for the browser, so no CORS needed).
+    location /api/ {
+        proxy_pass ${BACKEND_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # /api/chat/stream sends Server-Sent Events: forward each event immediately.
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;   # reranking + LLM can take a while
+        proxy_send_timeout 300s;
+    }
+
+    # Vite puts content-hashed files in /assets, so they can be cached forever.
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    # Single-page app: unknown paths fall back to index.html.
+    location / {
+        add_header Cache-Control "no-cache";
+        try_files $uri $uri/ /index.html;
+    }
+}
