@@ -7,7 +7,6 @@ pydantic-settings>=2.3
 
 # --- RAG core ---
 pymupdf>=1.24
-sentence-transformers>=3.0
 chromadb>=0.5.5
 rank-bm25>=0.2.2
 numpy

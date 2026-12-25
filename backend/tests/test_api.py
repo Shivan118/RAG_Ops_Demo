@@ -88,3 +88,19 @@ def test_chat_stream_reports_errors_as_events(client):
     with client.stream("POST", "/api/chat/stream", json={"question": "hi"}) as res:
         events = [json.loads(line[6:]) for line in res.iter_lines() if line.startswith("data: ")]
     assert events == [{"type": "error", "detail": "No documents indexed yet. Upload a PDF first."}]
+
+
+def test_liveness_and_readiness_probes(client):
+    assert client.get("/api/health/live").json() == {"status": "alive"}
+    ready = client.get("/api/health/ready")
+    assert ready.status_code == 200 and ready.json()["status"] == "ready"
+
+
+def test_readiness_fails_when_database_is_down(client, pipeline):
+    def broken_ping():
+        raise ConnectionError("database unreachable")
+
+    pipeline.conversations.ping = broken_ping
+    res = client.get("/api/health/ready")
+    assert res.status_code == 503 and "unreachable" in res.json()["detail"]
+    assert client.get("/api/health/live").status_code == 200  # liveness unaffected

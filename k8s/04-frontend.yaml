@@ -1,0 +1,82 @@
+# React UI served by nginx, which also proxies /api to the backend Service.
+# Stateless, so it runs 2 replicas: rolling updates have zero downtime.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-frontend
+  namespace: rag-chatbot
+  labels:
+    app.kubernetes.io/name: rag-frontend
+    app.kubernetes.io/part-of: rag-chatbot
+spec:
+  type: NodePort                   # Rancher Desktop exposes NodePorts on localhost
+  selector:
+    app.kubernetes.io/name: rag-frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      nodePort: 30080              # open http://localhost:30080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-frontend
+  namespace: rag-chatbot
+  labels:
+    app.kubernetes.io/name: rag-frontend
+    app.kubernetes.io/part-of: rag-chatbot
+spec:
+  replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rag-frontend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rag-frontend
+        app.kubernetes.io/part-of: rag-chatbot
+    spec:
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101                     # "nginx" user of nginx-unprivileged
+        runAsGroup: 101
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: frontend
+          image: rag-frontend:1.0.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: BACKEND_URL
+              value: "http://rag-backend:8000"
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits:   { cpu: 200m, memory: 64Mi }
+          # timeoutSeconds defaults to 1s, too tight for a busy laptop VM.
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 6
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "5"] }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }

@@ -15,7 +15,7 @@ export function defaultStep(steps) {
 export const SHORT = {
   history: "History", rewrite: "Rewrite", embed: "Embed", cache: "Cache lookup",
   vector_search: "Vector search", keyword_search: "BM25 search", fusion: "RRF fusion",
-  rerank: "Cross-encoder", guardrail: "Guardrail", prompt: "Prompt", llm: "LLM", save: "Persist",
+  rerank: "LLM rerank", guardrail: "Guardrail", prompt: "Prompt", llm: "LLM", save: "Persist",
 };
 
 // Tiny metric printed on each flow node.

@@ -23,10 +23,12 @@ class Settings(BaseSettings):
     llm_temperature: float = 0.1
     llm_max_tokens: int = 700
 
-    # --- Embeddings / reranking ---------------------------------------------
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    # --- Embeddings / reranking (OpenAI; with LLM_PROVIDER=mock both run offline) ---
+    embedding_model: str = "text-embedding-3-small"  # 1536-dim vectors
+    embedding_batch_size: int = 96  # texts per embeddings API call during ingestion
     reranker_enabled: bool = True
-    reranker_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    reranker_model: str = "gpt-4o-mini"  # LLM that scores candidate chunks 0-10
+    rerank_candidates: int = 15  # how many fused candidates the LLM reranker reads
 
     # --- Storage -------------------------------------------------------------
     chroma_dir: str = str(BACKEND_DIR / "data" / "chroma")
@@ -41,11 +43,9 @@ class Settings(BaseSettings):
     # --- Retrieval -----------------------------------------------------------
     retrieval_top_k: int = 20  # candidates fetched from EACH retriever (vector + BM25)
     rerank_top_n: int = 5  # chunks finally sent to the LLM
-    # Optional hard guardrail. Cross-encoder scores are logits (~ -11 ... +10), but they
-    # are NOT calibrated across domains: on resumes, tables or bullet lists even the
-    # correct chunk can score ~ -11. So by default (None) the reranker only ORDERS
-    # chunks and the LLM decides "not found". Set e.g. -8 to skip the LLM on clearly
-    # off-topic questions once you've checked scores on your own documents.
+    # Optional hard guardrail on the LLM reranker's 0-10 relevance scores. Off (None)
+    # by default: the reranker only ORDERS chunks and the answering LLM decides
+    # "not found". Set e.g. 2 to skip the answer call when nothing looks relevant.
     min_relevance_score: float | None = None
     history_turns: int = 4  # previous Q/A pairs used for query rewriting
 
@@ -58,6 +58,14 @@ class Settings(BaseSettings):
     # --- Upload limits / API -------------------------------------------------
     max_upload_mb: int = 25
     cors_origins: str = "http://localhost:5173"
+
+    @property
+    def collection_name(self) -> str:
+        """One Chroma collection per embedding model: vectors from different models
+        have different sizes/meanings and must never be mixed in one index."""
+        model = "mock" if self.llm_provider.lower() == "mock" else self.embedding_model
+        slug = "".join(c if c.isalnum() else "_" for c in model.lower())
+        return f"{self.chroma_collection}__{slug}"[:63]
 
     @property
     def cors_origin_list(self) -> list[str]:

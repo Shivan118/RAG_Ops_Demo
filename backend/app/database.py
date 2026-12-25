@@ -14,7 +14,7 @@ SQLAlchemy also speaks SQLite, which the tests use so they need no Postgres.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, create_engine, select
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, create_engine, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -67,6 +67,11 @@ class ConversationStore:
 
     def init_schema(self) -> None:
         Base.metadata.create_all(self.engine)
+
+    def ping(self) -> None:
+        """Raise if the database is unreachable (used by the readiness probe)."""
+        with self.engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
 
     def _session(self) -> Session:
         return self.SessionLocal()

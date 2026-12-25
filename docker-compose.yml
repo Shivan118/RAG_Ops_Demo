@@ -1,6 +1,13 @@
 # Local PostgreSQL for conversation storage.
 #   docker compose up -d      (start)
 #   docker compose down       (stop; data is kept in the named volume)
+#
+# Full stack in containers (Phase 2), without Kubernetes:
+#   docker compose --profile app up -d --build     -> http://localhost:8080
+#   docker compose --profile app down
+# Note: if a PostgreSQL is already installed on Windows and using port 5432,
+# the "5432:5432" mapping below fails. The app profile doesn't need it, so
+# remove that line, or change it to "5433:5432".
 services:
   postgres:
     image: postgres:16-alpine
@@ -18,5 +25,37 @@ services:
       interval: 5s
       retries: 10
 
+  backend:
+    profiles: ["app"]
+    build: ./backend
+    image: rag-backend:1.0.0
+    env_file: backend/.env          # OPENAI_API_KEY, LLM_PROVIDER, ...
+    environment:                    # overrides the values from backend/.env
+      DATABASE_URL: postgresql+psycopg://rag:rag@postgres:5432/rag_chatbot
+      CHROMA_DIR: /app/data/chroma
+      UPLOAD_DIR: /app/data/uploads
+    volumes:
+      - backend-data:/app/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 1536m
+    restart: unless-stopped
+
+  frontend:
+    profiles: ["app"]
+    build: ./frontend
+    image: rag-frontend:1.0.0
+    environment:
+      BACKEND_URL: http://backend:8000
+    ports:
+      - "8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy  # uses the HEALTHCHECK in backend/Dockerfile
+    mem_limit: 64m
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  backend-data:

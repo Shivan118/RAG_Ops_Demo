@@ -1,0 +1,149 @@
+# FastAPI backend: RAG pipeline, embeddings, reranker, ChromaDB.
+#
+# Why replicas: 1?  ChromaDB here is an embedded, file-based database on a
+# ReadWriteOnce volume, and the answer cache lives in process memory. Running
+# several replicas would give each its own cache and risk concurrent writes to
+# the same Chroma files. To scale out you would move Chroma to its own server
+# (chroma run / a Chroma Deployment) and the cache to Redis.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rag-backend-data
+  namespace: rag-chatbot
+  labels:
+    app.kubernetes.io/name: rag-backend
+    app.kubernetes.io/part-of: rag-chatbot
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi            # ChromaDB index + uploaded PDFs
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-backend
+  namespace: rag-chatbot
+  labels:
+    app.kubernetes.io/name: rag-backend
+    app.kubernetes.io/part-of: rag-chatbot
+spec:
+  type: ClusterIP              # only the frontend (nginx) talks to it
+  selector:
+    app.kubernetes.io/name: rag-backend
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-backend
+  namespace: rag-chatbot
+  labels:
+    app.kubernetes.io/name: rag-backend
+    app.kubernetes.io/part-of: rag-chatbot
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5          # how many old ReplicaSets are kept for rollbacks
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1                  # start the new pod first...
+      maxUnavailable: 0            # ...and only remove the old one once the new one is Ready
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rag-backend
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rag-backend
+        app.kubernetes.io/part-of: rag-chatbot
+    spec:
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001                     # makes the volume writable for uid 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        # Wait until Postgres accepts connections, so the app doesn't crash-loop at startup.
+        - name: wait-for-postgres
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "until nc -z rag-postgres 5432; do echo waiting for postgres; sleep 2; done"]
+          resources:
+            requests: { cpu: 10m, memory: 8Mi }
+            limits:   { cpu: 50m, memory: 16Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+      containers:
+        - name: backend
+          image: rag-backend:1.0.0
+          imagePullPolicy: IfNotPresent    # local image built by Rancher Desktop's dockerd
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: rag-config
+          env:
+            - name: OPENAI_API_KEY
+              valueFrom: { secretKeyRef: { name: rag-secrets, key: OPENAI_API_KEY } }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: rag-secrets, key: POSTGRES_PASSWORD } }
+            # $(VAR) expands variables defined above / via envFrom.
+            - name: DATABASE_URL
+              value: "postgresql+psycopg://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)"
+          # Embeddings and reranking are OpenAI API calls, so the pod holds no ML
+          # models in memory: ~200-300 Mi is typical (ChromaDB + FastAPI).
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+          # Startup is fast now, but a busy laptop VM can be slow: allow up to
+          # 2.5 minutes before liveness checks begin.
+          startupProbe:
+            httpGet: { path: /api/health/live, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 30
+          # Restart the container only if it stops responding for ~2 minutes,
+          # so a temporarily overloaded node doesn't trigger pointless restarts.
+          livenessProbe:
+            httpGet: { path: /api/health/live, port: http }
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 6
+          # Only send traffic when Postgres + ChromaDB are reachable.
+          readinessProbe:
+            httpGet: { path: /api/health/ready, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              # Give the Service time to stop routing to this pod before shutdown.
+              exec: { command: ["python", "-c", "import time; time.sleep(5)"] }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: rag-backend-data
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

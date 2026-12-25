@@ -7,10 +7,10 @@ A small, beginner-friendly **Retrieval-Augmented Generation (RAG)** chatbot. Upl
 | Frontend | React 18 + Vite |
 | API | FastAPI (Python 3.11) |
 | PDF extraction | PyMuPDF |
-| Embeddings | Sentence Transformers `all-MiniLM-L6-v2` (local, free) |
+| Embeddings | OpenAI `text-embedding-3-small` (1536-dim; offline hash embedder in mock mode) |
 | Vector DB | ChromaDB (persistent, on disk) |
 | Keyword search | BM25 (`rank-bm25`) |
-| Reranking | Cross-encoder `ms-marco-MiniLM-L-6-v2` (local, free) |
+| Reranking | LLM reranker: `gpt-4o-mini` scores candidates 0-10 (pass-through in mock mode) |
 | LLM | OpenAI (`gpt-4o-mini` by default), or `mock` for offline tests |
 | Conversation storage | PostgreSQL (SQLAlchemy) |
 | Cache | In-memory exact + semantic answer cache |
@@ -34,10 +34,10 @@ RAG_Development_to_Production_Deployment/
 │   │   ├── exceptions.py       # typed errors -> HTTP status codes
 │   │   ├── pdf_loader.py       # PDF -> text per page
 │   │   ├── chunker.py          # page text -> overlapping chunks
-│   │   ├── embeddings.py       # text -> vectors (MiniLM)
+│   │   ├── embeddings.py       # text -> vectors (OpenAI embeddings)
 │   │   ├── vector_store.py     # ChromaDB wrapper
 │   │   ├── retriever.py        # hybrid search: vector + BM25 + RRF
-│   │   ├── reranker.py         # cross-encoder reranking
+│   │   ├── reranker.py         # LLM reranking (OpenAI)
 │   │   ├── prompts.py          # prompt templates
 │   │   ├── llm.py              # OpenAI client + mock client
 │   │   ├── cache.py            # exact + semantic answer cache
@@ -97,7 +97,7 @@ cp .env.example .env          # Windows: copy .env.example .env
 
 uvicorn app.main:app --reload --port 8000
 ```
-The first start downloads the embedding model (~90 MB) and reranker (~90 MB). After that they're cached.
+There are no local models to download: embeddings and reranking are OpenAI API calls, so the backend starts in a few seconds.
 API docs are at http://localhost:8000/docs.
 
 ### Step 3: Frontend
@@ -114,7 +114,7 @@ Open http://localhost:5173, upload a PDF, and start asking questions.
 cd backend
 pytest
 ```
-The tests need no OpenAI key, no Postgres and no model downloads. They use a mock LLM, SQLite in memory, an in-memory ChromaDB and a fake embedder.
+The tests need no OpenAI key and no Postgres. They use a mock LLM, fake OpenAI clients, SQLite in memory, an in-memory ChromaDB and a fake embedder.
 
 ### Offline / no-key mode
 Set `LLM_PROVIDER=mock` in `backend/.env`. Answers become echoes of the top source (prefixed with `[MOCK]`), which is enough to test the UI and pipeline without spending money. Set it back to `openai` for real answers.
@@ -133,7 +133,7 @@ ASK:     question
            ├─(1) rewrite follow-up into a standalone question   (uses chat history)
            ├─(2) cache lookup ── hit? ──► return cached answer   (no LLM call!)
            ├─(3) hybrid retrieval: vector search + BM25 ─► RRF fusion  (~20-40 candidates)
-           ├─(4) cross-encoder rerank ─► keep best 5
+           ├─(4) LLM rerank (OpenAI scores 0-10) ─► keep best 5
            ├─(5) relevance guardrail ─► nothing relevant? say "not found"
            ├─(6) OpenAI answers using only those 5 chunks, citing [S1], [S2]…
            └─(7) save answer to cache + PostgreSQL
@@ -145,13 +145,13 @@ ASK:     question
 
 **`chunker.py`: chunking.** Whole pages are too long to embed well and too long to send to the LLM. We split each page into chunks of about 800 characters. The splitter tries paragraph breaks first, then lines, then sentences, then words, so chunks stay readable. Neighbouring chunks **overlap** by 150 characters so a sentence cut at a boundary can still be found. Chunks never cross pages, so each one cites exactly one page.
 
-**`embeddings.py`: embeddings.** `all-MiniLM-L6-v2` turns any text into 384 numbers. Texts with similar meaning get similar vectors. It runs locally on CPU at no cost. Vectors are normalised, so the dot product equals cosine similarity.
+**`embeddings.py`: embeddings.** OpenAI's `text-embedding-3-small` turns any text into 1,536 numbers. Texts with similar meaning get similar vectors. It runs on OpenAI's servers, so there's no local model, no PyTorch, and the backend stays small. Ingestion sends chunks in batches (`EMBEDDING_BATCH_SIZE`). Each embedding model gets its own Chroma collection (`pdf_chunks__<model>`), because vectors from different models can't be mixed: after switching models, re-upload your PDFs. In mock mode, an offline hash embedder is used instead. Vectors are normalised, so the dot product equals cosine similarity.
 
 **`vector_store.py`: ChromaDB.** Stores each chunk's text, vector and metadata (file name, page, doc id) on disk in `backend/data/chroma`. A search returns the chunks whose vectors are closest to the question's vector. The document id is a hash of the file contents, so uploading the same PDF twice doesn't duplicate it.
 
 **`retriever.py`: hybrid search (advanced).** Vector search understands meaning but can miss exact terms like `ISO-27001`, names or error codes. **BM25** keyword search catches exact terms but misses paraphrases. We run both and merge the two rankings with **Reciprocal Rank Fusion**: `score = Σ 1/(60 + rank)`. A chunk ranked high by both methods wins.
 
-**`reranker.py`: reranking (advanced).** Retrieval embeds the question and the chunks *separately*, which is fast but rough. A **cross-encoder** reads question and chunk *together* and scores relevance much more accurately. It's too slow to run on every chunk, so it only reranks the ~20-40 candidates. This is the standard "retrieve wide, rerank narrow" pattern.
+**`reranker.py`: reranking (advanced).** Retrieval embeds the question and the chunks *separately*, which is fast but rough. The **LLM reranker** ("LLM-as-a-judge") sends the question plus the top `RERANK_CANDIDATES` chunks (each labelled with its file name) to `gpt-4o-mini` in **one** JSON-mode call, gets a 0-10 relevance score per chunk, and keeps the best `RERANK_TOP_N`. This is the standard "retrieve wide (cheap), rerank narrow (smart)" pattern. If the call fails, it falls back to the retrieval order instead of failing the request.
 
 **Relevance guardrail (advanced).** If even the best reranked chunk scores below `MIN_RELEVANCE_SCORE`, we reply "I couldn't find that in the uploaded documents" and **skip the LLM**. This reduces hallucinations and saves money.
 
@@ -215,8 +215,11 @@ How it works: `RAGPipeline.ask(..., on_event=...)` reports each step through a s
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | 800 / 150 | characters |
 | `RETRIEVAL_TOP_K` | 20 | candidates per retriever |
 | `RERANK_TOP_N` | 5 | chunks sent to the LLM |
-| `RERANKER_ENABLED` | true | turn the cross-encoder off for speed |
-| `MIN_RELEVANCE_SCORE` | -4.0 | guardrail threshold (cross-encoder logit) |
+| `EMBEDDING_MODEL` | `text-embedding-3-small` | OpenAI embedding model |
+| `RERANKER_ENABLED` | true | turn the LLM reranker off (saves one API call per question) |
+| `RERANKER_MODEL` | `gpt-4o-mini` | model that scores the candidates |
+| `RERANK_CANDIDATES` | 15 | how many fused candidates the reranker reads |
+| `MIN_RELEVANCE_SCORE` | off | optional guardrail on the 0-10 rerank score (e.g. 2) |
 | `HISTORY_TURNS` | 4 | Q/A pairs used for query rewriting |
 | `CACHE_ENABLED` | true | answer cache on/off |
 | `SEMANTIC_CACHE_THRESHOLD` | 0.95 | lower = more aggressive reuse |

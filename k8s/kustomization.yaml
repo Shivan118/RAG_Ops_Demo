@@ -1,0 +1,19 @@
+# Apply everything (except the Secret) with:  kubectl apply -k k8s/
+# The Secret is created separately so real keys never live in git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - 00-namespace.yaml
+  - 01-configmap.yaml
+  - 02-postgres.yaml
+  - 03-backend.yaml
+  - 04-frontend.yaml
+
+# Central place for image tags. For a release, change newTag (or use
+# `kubectl set image`, see DEPLOYMENT.md) and re-apply.
+images:
+  - name: rag-backend
+    newTag: 1.1.0
+  - name: rag-frontend
+    newTag: 1.1.0
