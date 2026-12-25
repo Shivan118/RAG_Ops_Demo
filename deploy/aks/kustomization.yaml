@@ -1,0 +1,71 @@
+# AKS overlay (Phase 3): reuses the Phase 2 manifests in k8s/ UNCHANGED and
+# only adjusts what differs on Azure. Render it with:
+#   kubectl kustomize deploy/aks
+#
+# The CI/CD workflow (.github/workflows/ci-cd-aks.yml) replaces the two
+# placeholders below at deploy time:
+#   ACR_LOGIN_SERVER -> e.g. ragchatbotacr123.azurecr.io
+#   IMAGE_TAG        -> e.g. sha-1a2b3c4d5e6f (the git commit that was built)
+# Do not commit real values here: the placeholders keep this file reusable.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../k8s
+
+# Point the images at Azure Container Registry. These run after the base's own
+# `images:` entries, so they win over the local 1.1.0 tags.
+images:
+  - name: rag-backend
+    newName: ACR_LOGIN_SERVER/rag-backend
+    newTag: IMAGE_TAG
+  - name: rag-frontend
+    newName: ACR_LOGIN_SERVER/rag-frontend
+    newTag: IMAGE_TAG
+
+patches:
+  # 1) The Namespace is created ONCE by an administrator (see AZURE_CICD.md,
+  #    step 4). Leaving it out here means the pipeline's identity only needs
+  #    permissions inside the rag-chatbot namespace, never cluster-wide.
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: rag-chatbot
+
+  # 2) Expose the UI through an Azure Load Balancer instead of a laptop NodePort.
+  #    COST: this creates a public IP address, which Azure bills per hour.
+  - target:
+      kind: Service
+      name: rag-frontend
+    patch: |-
+      - op: replace
+        path: /spec/type
+        value: LoadBalancer
+      - op: remove
+        path: /spec/ports/0/nodePort
+
+  # 3) Label every pod with the commit it runs, so `kubectl get pods -L app.kubernetes.io/version`
+  #    shows which build is live. The workflow replaces IMAGE_TAG here too.
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/metadata/labels/app.kubernetes.io~1version
+        value: IMAGE_TAG
+
+# NOTE on the backend's RollingUpdate strategy (kept from k8s/03-backend.yaml):
+# its data volume is an Azure Disk (ReadWriteOnce), which can attach to only ONE
+# node at a time. With the recommended single-node cluster that is fine. If you
+# add nodes, a new backend pod scheduled on another node gets stuck with a
+# "Multi-Attach error". In that case uncomment this patch (short downtime per
+# deploy instead of a stuck rollout):
+#
+#  - target:
+#      kind: Deployment
+#      name: rag-backend
+#    patch: |-
+#      - op: replace
+#        path: /spec/strategy
+#        value: { type: Recreate }

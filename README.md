@@ -16,6 +16,8 @@ A small, beginner-friendly **Retrieval-Augmented Generation (RAG)** chatbot. Upl
 | Cache | In-memory exact + semantic answer cache |
 | Tests | pytest (fully offline) |
 
+**Deployment phases:** local development (this README) → [Phase 2: Docker + Kubernetes on Rancher Desktop](DEPLOYMENT.md) → [Phase 3: CI/CD with GitHub Actions to Azure AKS](AZURE_CICD.md) (paid Azure resources).
+
 ---
 
 ## 1. Project structure

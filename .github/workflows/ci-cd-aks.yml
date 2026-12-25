@@ -1,0 +1,453 @@
+# =============================================================================
+# CI/CD: lint -> test -> build & push to ACR -> deploy to AKS -> verify
+#
+# Full setup guide (Azure resources, permissions, GitHub settings, costs,
+# rollback, cleanup): AZURE_CICD.md
+#
+# When it runs:
+#   pull_request to main  -> lint, test, build images (NOT pushed, nothing deployed)
+#   push to main          -> everything, including push to ACR and deploy to AKS
+#   manual (Run workflow) -> same as push; or, with "rollback_tag" filled in,
+#                            skips building and redeploys an existing image tag
+#
+# Authentication: GitHub OIDC (no Azure passwords or client secrets stored in
+# GitHub). Two separate Azure identities are used:
+#   AZURE_PUSH_CLIENT_ID   - may push images to ACR, only from the main branch
+#   AZURE_DEPLOY_CLIENT_ID - may deploy into the rag-chatbot namespace, only
+#                            from the "production" GitHub environment
+# =============================================================================
+name: CI/CD - AKS
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"            # documentation-only commits don't trigger a deploy
+  workflow_dispatch:
+    inputs:
+      rollback_tag:
+        description: >-
+          Optional. An image tag that already exists in ACR (e.g. sha-1a2b3c4d5e6f) to
+          redeploy instead of building. Leave empty for a normal build + deploy.
+        required: false
+        default: ""
+
+# Least privilege by default; jobs that talk to Azure add id-token: write.
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11"          # same as backend/Dockerfile
+  NODE_VERSION: "22"              # same as frontend/Dockerfile
+  RUFF_VERSION: "0.8.6"
+  KUBECONFORM_VERSION: "v0.6.7"
+  NAMESPACE: rag-chatbot
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # STAGE 1 - LINT: fast static checks, no code is executed.
+  # ---------------------------------------------------------------------------
+  lint:
+    name: "1. Lint"
+    if: github.event_name != 'workflow_dispatch' || inputs.rollback_tag == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Python lint (ruff)
+        working-directory: backend
+        run: |
+          pip install "ruff==${RUFF_VERSION}"
+          ruff check app tests --output-format=github
+
+      - name: Dockerfile lint (hadolint) - backend
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: backend/Dockerfile
+          failure-threshold: error
+
+      - name: Dockerfile lint (hadolint) - frontend
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: frontend/Dockerfile
+          failure-threshold: error
+
+      - uses: azure/setup-kubectl@v4
+
+      - name: Kubernetes manifest validation (kustomize + kubeconform)
+        run: |
+          curl -sSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz kubeconform
+          # Local (Phase 2) manifests and the AKS overlay must both render and be valid.
+          kubectl kustomize k8s        > rendered-local.yaml
+          kubectl kustomize deploy/aks > rendered-aks.yaml
+          ./kubeconform -strict -summary -kubernetes-version 1.30.0 rendered-local.yaml rendered-aks.yaml
+
+  # ---------------------------------------------------------------------------
+  # STAGE 2 - TEST: run the code. Backend unit/API tests are fully offline
+  # (mock LLM, in-memory ChromaDB, SQLite), so no API key or database is needed.
+  # ---------------------------------------------------------------------------
+  test-backend:
+    name: "2a. Test backend (pytest)"
+    if: github.event_name != 'workflow_dispatch' || inputs.rollback_tag == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run pytest
+        env:
+          LLM_PROVIDER: mock      # belt and braces: never call OpenAI from CI
+        run: pytest --junitxml=pytest-report.xml
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-report
+          path: backend/pytest-report.xml
+          retention-days: 7
+
+  test-frontend:
+    name: "2b. Test frontend (build)"
+    if: github.event_name != 'workflow_dispatch' || inputs.rollback_tag == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install and build
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+  # ---------------------------------------------------------------------------
+  # STAGE 3 - BUILD & PUSH: build both images. On main they are tagged with the
+  # commit SHA and pushed to Azure Container Registry; on PRs they are only built.
+  # ---------------------------------------------------------------------------
+  build:
+    name: "3. Build & push (${{ matrix.component }})"
+    needs: [lint, test-backend, test-frontend]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write             # lets the job request an OIDC token for Azure
+    strategy:
+      fail-fast: true
+      matrix:
+        component: [backend, frontend]
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute image tag
+        # Immutable, traceable tag: every image maps to exactly one commit.
+        run: echo "TAG=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Azure login (OIDC, push identity)
+        if: env.PUSH == 'true'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_PUSH_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Log in to ACR and choose image name
+        run: |
+          if [ "$PUSH" = "true" ]; then
+            az acr login --name "${{ vars.ACR_NAME }}"
+            LOGIN_SERVER=$(az acr show --name "${{ vars.ACR_NAME }}" --query loginServer -o tsv)
+            echo "IMAGE=${LOGIN_SERVER}/rag-${{ matrix.component }}" >> "$GITHUB_ENV"
+          else
+            echo "IMAGE=rag-${{ matrix.component }}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build${{ env.PUSH == 'true' && ' and push' || '' }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.component }}
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
+      - name: Confirm the image is in ACR
+        if: env.PUSH == 'true'
+        run: |
+          az acr repository show --name "${{ vars.ACR_NAME }}" \
+            --image "rag-${{ matrix.component }}:${TAG}" -o table
+          echo "Pushed \`${IMAGE}:${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # STAGE 4 - DEPLOY & VERIFY: apply the AKS overlay with the new tag, wait for
+  # the rollout, run health checks, and roll back automatically on failure.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: "4. Deploy to AKS"
+    needs: [build]
+    # Runs after a successful build, or alone for a manual rollback_tag run.
+    if: >-
+      !cancelled() && !failure()
+      && github.event_name != 'pull_request'
+      && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production            # add required reviewers here for a manual approval gate
+      url: ${{ steps.verify.outputs.app_url }}
+    concurrency:
+      group: aks-production       # never two deployments at the same time...
+      cancel-in-progress: false   # ...and never abort one halfway
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Choose image tag
+        id: tag
+        env:
+          ROLLBACK_TAG: ${{ inputs.rollback_tag }}
+        run: |
+          if [ -n "$ROLLBACK_TAG" ]; then
+            if ! [[ "$ROLLBACK_TAG" =~ ^[A-Za-z0-9._-]{1,128}$ ]]; then
+              echo "::error::rollback_tag may contain only letters, digits, '.', '_' and '-'"; exit 1
+            fi
+            echo "tag=$ROLLBACK_TAG" >> "$GITHUB_OUTPUT"; echo "mode=rollback" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"; echo "mode=release" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Azure login (OIDC, deploy identity)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_DEPLOY_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Check both images exist in ACR
+        id: acr
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          LOGIN_SERVER=$(az acr show --name "${{ vars.ACR_NAME }}" --query loginServer -o tsv)
+          echo "login_server=$LOGIN_SERVER" >> "$GITHUB_OUTPUT"
+          for c in backend frontend; do
+            if ! az acr repository show --name "${{ vars.ACR_NAME }}" --image "rag-$c:$TAG" -o none; then
+              echo "::error::Image rag-$c:$TAG not found in ACR ${{ vars.ACR_NAME }}"; exit 1
+            fi
+          done
+
+      - uses: azure/setup-kubectl@v4
+
+      - uses: azure/use-kubelogin@v1
+        with:
+          kubelogin-version: "v0.1.4"
+
+      - name: Connect to the AKS cluster
+        uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ vars.AKS_RESOURCE_GROUP }}
+          cluster-name: ${{ vars.AKS_CLUSTER_NAME }}
+          admin: "false"           # never use the cluster-admin credential from CI
+          use-kubelogin: "true"    # authenticate to Kubernetes with the Entra ID (OIDC) login
+
+      - name: Pre-flight checks
+        id: preflight
+        run: |
+          # The namespace and the Secret are created once by an admin (AZURE_CICD.md step 4);
+          # real keys never pass through GitHub.
+          if ! kubectl get secret rag-secrets -n "$NAMESPACE" -o name; then
+            echo "::error::Secret rag-secrets is missing in namespace $NAMESPACE (or the namespace itself is). See AZURE_CICD.md step 4."
+            exit 1
+          fi
+          # Remember what is running now, for the summary and for automatic rollback.
+          for d in rag-backend rag-frontend; do
+            IMG=$(kubectl get deployment "$d" -n "$NAMESPACE" \
+                  -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null || true)
+            echo "${d//-/_}_previous=${IMG}" >> "$GITHUB_OUTPUT"
+            echo "$d currently runs: ${IMG:-<not deployed yet>}"
+          done
+
+      - name: Render manifests for this release
+        env:
+          LOGIN_SERVER: ${{ steps.acr.outputs.login_server }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # Fill in the placeholders of the AKS overlay (only in this CI workspace).
+          sed -i "s|ACR_LOGIN_SERVER|${LOGIN_SERVER}|g; s|IMAGE_TAG|${TAG}|g" deploy/aks/kustomization.yaml
+          kubectl kustomize deploy/aks > rendered-aks.yaml
+          grep -n "image:" rendered-aks.yaml
+          # Ask the API server to validate everything WITHOUT changing anything.
+          kubectl apply --dry-run=server -f rendered-aks.yaml
+
+      - name: Upload rendered manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-aks-manifests
+          path: rendered-aks.yaml
+          retention-days: 30
+
+      - name: Apply to the cluster
+        id: apply
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          MODE: ${{ steps.tag.outputs.mode }}
+        run: |
+          kubectl apply -f rendered-aks.yaml
+          # Shows up in `kubectl rollout history` so you can see which commit each revision was.
+          kubectl annotate deployment/rag-backend deployment/rag-frontend -n "$NAMESPACE" --overwrite \
+            "kubernetes.io/change-cause=${MODE} ${TAG} by ${GITHUB_ACTOR} (run ${GITHUB_RUN_ID})"
+
+      - name: Wait for the rollout
+        run: |
+          kubectl rollout status statefulset/rag-postgres -n "$NAMESPACE" --timeout=300s
+          # The first deploy also provisions disks and pulls images, hence the generous timeout.
+          kubectl rollout status deployment/rag-backend  -n "$NAMESPACE" --timeout=600s
+          kubectl rollout status deployment/rag-frontend -n "$NAMESPACE" --timeout=300s
+
+      - name: Verify deployment (health checks)
+        id: verify
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          LOGIN_SERVER: ${{ steps.acr.outputs.login_server }}
+        run: |
+          retry() {  # retry <attempts> <seconds between> <command...>
+            local n=$1 s=$2; shift 2
+            for i in $(seq 1 "$n"); do "$@" && return 0; echo "  attempt $i/$n failed, retrying in ${s}s"; sleep "$s"; done
+            return 1
+          }
+          new_pod() {  # a Running pod of the NEW version (old pods may still be terminating)
+            kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/name=$1,app.kubernetes.io/version=$TAG" \
+              --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true
+          }
+
+          echo "== 1. Running images are the ones we built"
+          for c in backend frontend; do
+            RUNNING=$(kubectl get deployment "rag-$c" -n "$NAMESPACE" -o jsonpath='{.spec.template.spec.containers[0].image}')
+            [ "$RUNNING" = "$LOGIN_SERVER/rag-$c:$TAG" ] || { echo "::error::rag-$c runs $RUNNING"; exit 1; }
+            echo "  rag-$c -> $RUNNING"
+          done
+
+          BACKEND_POD=$(new_pod rag-backend); FRONTEND_POD=$(new_pod rag-frontend)
+          [ -n "$BACKEND_POD" ] && [ -n "$FRONTEND_POD" ] || { echo "::error::No running pod of version $TAG"; exit 1; }
+
+          echo "== 2. Backend readiness (database + vector store reachable)"
+          retry 5 6 kubectl exec -n "$NAMESPACE" "$BACKEND_POD" -c backend -- python -c \
+            "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/health/ready', timeout=10).read().decode())"
+
+          echo "== 3. Frontend nginx and its /api proxy to the backend Service"
+          retry 5 6 kubectl exec -n "$NAMESPACE" "$FRONTEND_POD" -c frontend -- wget -qO- -T 10 http://127.0.0.1:8080/healthz
+          retry 5 6 kubectl exec -n "$NAMESPACE" "$FRONTEND_POD" -c frontend -- wget -qO- -T 10 http://127.0.0.1:8080/api/health
+
+          echo "== 4. Public endpoint (Azure Load Balancer)"
+          IP=""
+          for i in $(seq 1 30); do   # a new public IP can take a few minutes the first time
+            IP=$(kubectl get svc rag-frontend -n "$NAMESPACE" -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+            [ -n "$IP" ] && break; echo "  waiting for public IP ($i/30)"; sleep 10
+          done
+          if [ -z "$IP" ]; then
+            echo "::warning::The app is healthy inside the cluster, but the Load Balancer has no public IP yet. Check: kubectl get svc rag-frontend -n $NAMESPACE"
+          else
+            retry 12 10 curl -fsS --max-time 10 "http://$IP/healthz"
+            retry 6 10 curl -fsS --max-time 15 "http://$IP/api/health"
+            echo "app_url=http://$IP" >> "$GITHUB_OUTPUT"
+          fi
+
+      # -------------------------------------------------------------- failure handling
+      - name: Diagnostics (on failure)
+        if: failure() && steps.preflight.outcome == 'success'
+        run: |
+          set +e
+          echo "::group::Pods";    kubectl get pods -n "$NAMESPACE" -o wide -L app.kubernetes.io/version; echo "::endgroup::"
+          echo "::group::Events";  kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp | tail -40; echo "::endgroup::"
+          echo "::group::Describe backend pods";  kubectl describe pods -n "$NAMESPACE" -l app.kubernetes.io/name=rag-backend;  echo "::endgroup::"
+          echo "::group::Describe frontend pods"; kubectl describe pods -n "$NAMESPACE" -l app.kubernetes.io/name=rag-frontend; echo "::endgroup::"
+          echo "::group::Backend logs";  kubectl logs -n "$NAMESPACE" deployment/rag-backend -c backend --tail=100; echo "::endgroup::"
+          echo "::group::Backend logs (previous crash)"; kubectl logs -n "$NAMESPACE" deployment/rag-backend -c backend --previous --tail=100; echo "::endgroup::"
+          exit 0
+
+      - name: Automatic rollback (on failure)
+        if: failure() && steps.apply.outcome == 'success'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          LOGIN_SERVER: ${{ steps.acr.outputs.login_server }}
+          PREV_BACKEND: ${{ steps.preflight.outputs.rag_backend_previous }}
+          PREV_FRONTEND: ${{ steps.preflight.outputs.rag_frontend_previous }}
+        run: |
+          set +e
+          rolled_back=0
+          for c in backend frontend; do
+            [ "$c" = backend ] && PREV=$PREV_BACKEND || PREV=$PREV_FRONTEND
+            NEW="$LOGIN_SERVER/rag-$c:$TAG"
+            if [ -z "$PREV" ]; then
+              echo "rag-$c: first deployment, there is no previous version to roll back to."
+            elif [ "$PREV" = "$NEW" ]; then
+              echo "rag-$c: image did not change in this run, nothing to undo."
+            else
+              echo "rag-$c: rolling back from $NEW to the previous revision ($PREV)"
+              kubectl rollout undo deployment/rag-$c -n "$NAMESPACE"
+              kubectl rollout status deployment/rag-$c -n "$NAMESPACE" --timeout=300s
+              rolled_back=1
+            fi
+          done
+          {
+            echo "## Deployment failed"
+            if [ $rolled_back = 1 ]; then
+              echo "Deployments were rolled back to their previous revision. ConfigMap changes are NOT undone automatically: revert the commit if config caused the failure."
+            else
+              echo "Nothing was rolled back. See the Diagnostics step."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          # The job stays failed (red) so the broken commit is visible.
+
+      - name: Deployment summary
+        if: success()
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          MODE: ${{ steps.tag.outputs.mode }}
+          URL: ${{ steps.verify.outputs.app_url }}
+          PREV_BACKEND: ${{ steps.preflight.outputs.rag_backend_previous }}
+        run: |
+          {
+            echo "## Deployed \`$TAG\` to AKS ($MODE)"
+            echo "- URL: ${URL:-public IP still pending}"
+            echo "- Previous backend image: \`${PREV_BACKEND:-none}\`"
+            echo "- To roll back: Actions -> CI/CD - AKS -> Run workflow -> rollback_tag = the previous \`sha-...\` tag"
+          } >> "$GITHUB_STEP_SUMMARY"
